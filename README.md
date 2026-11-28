@@ -1,4 +1,8 @@
-# clawscope
+<p align="center"><img src="docs/assets/banner.png" alt="clawscope: Inspect your OpenClaw agent sessions from the command line" width="880"></p>
+<p align="center"><strong>Inspect your OpenClaw agent sessions from the command line</strong></p>
+<p align="center"><a href="https://github.com/conao3/rust-clawscope/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-clawscope?style=flat" alt="GitHub stars"></a></p>
+<p align="center"><a href="#features">Features</a> | <a href="#installation">Installation</a> | <a href="#usage">Usage</a> | <a href="#license">License</a></p>
+<h1>clawscope</h1>
 
 A CLI tool to inspect [OpenClaw](https://openclaw.dev) agent sessions.
 
