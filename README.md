@@ -6,6 +6,8 @@
 
 A CLI tool to inspect [OpenClaw](https://openclaw.dev) agent sessions.
 
+The name combines `claw` (from OpenClaw) and `scope`, for inspecting agent sessions.
+
 ## Features
 
 - List all OpenClaw sessions with their status and last active time
