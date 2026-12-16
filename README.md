@@ -11,7 +11,8 @@ The name combines `claw` (from OpenClaw) and `scope`, for inspecting agent sessi
 ## Features
 
 - List all OpenClaw sessions with their status and last active time
-- Highlights active sessions (updated within the last 5 minutes)
+- Highlights active sessions (updated less than 5 minutes ago)
+- Filters by status and limits the results to the most recently updated matches
 - Human-readable relative timestamps ("2 minutes ago", "1 hour ago", etc.)
 
 ## Installation
@@ -53,11 +54,18 @@ clawscope session list-sessions --output text
 SESSION                                          STATUS    LAST ACTIVE
 ---------------------------------------------------------------------------
 agent:main:main                                  active    2 minutes ago
-agent:main:telegram:group:-1003884066398:topic:1 stopped   1 hour ago
+agent:main:example:topic:1                       stopped   1 hour ago
 agent:codex-usage:main                           stopped   8 hours ago
 ```
 
-Sessions are sorted with active sessions first, then by most recently updated.
+Sessions are sorted newest first, which puts active sessions before stopped ones.
+Sessions with identical timestamps are sorted by session key.
+
+To show the five most recently updated active sessions:
+
+```bash
+clawscope session list-sessions --status active --limit 5 --output text
+```
 
 Without `--output text`, clawscope prints the same list as JSON:
 
@@ -85,7 +93,7 @@ agent:main:main
 ```
 
 **Status values:**
-- `active` — session was updated within the last 5 minutes
+- `active` — session was updated less than 5 minutes ago; a future timestamp is treated as just now
 - `stopped` — session has not been updated recently
 
 ### Parameters
@@ -93,6 +101,8 @@ agent:main:main
 `clawscope session list-sessions`:
 
 - `--sessions-file <PATH>`: OpenClaw `sessions.json` to read (default `~/.openclaw/agents/main/sessions/sessions.json`).
+- `--status <active|stopped>`: Only include sessions of this status.
+- `--limit <N>`: Show at most N sessions after filtering and sorting. Zero shows no rows.
 
 Common to every subcommand:
 
@@ -105,11 +115,18 @@ Common to every subcommand:
 
 Reads from `~/.openclaw/agents/main/sessions/sessions.json`, or the file given with `--sessions-file`.
 
+The file must be a JSON object keyed by session name, with an integer
+`updatedAt` timestamp in milliseconds in each entry. If only some entries
+are invalid, they are skipped and a warning is printed to stderr, leaving
+stdout usable as JSON. Invalid JSON, a non-object root, and a nonempty index
+with no valid entries return exit code 254. An empty index or filter result
+is not an error.
+
 ## Requirements
 
 - OpenClaw must be installed and have been run at least once
-- Rust 1.70+ (for building from source)
+- A current stable Rust toolchain (for building from source)
 
 ## License
 
-MIT
+Apache-2.0
