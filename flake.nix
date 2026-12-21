@@ -26,10 +26,10 @@
           ];
 
           shellHook = ''
-            echo "clawscope dev shell"
-            echo "  cargo build   - build the project"
-            echo "  cargo test    - run tests"
-            echo "  cargo run -- session list-sessions --output text  - list sessions"
+            echo >&2 "clawscope dev shell"
+            echo >&2 "  cargo build   - build the project"
+            echo >&2 "  cargo test    - run tests"
+            echo >&2 "  cargo run -- session list-sessions --output text  - list sessions"
           '';
         };
 

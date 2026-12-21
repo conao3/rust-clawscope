@@ -17,6 +17,12 @@ The name combines `claw` (from OpenClaw) and `scope`, for inspecting agent sessi
 
 ## Installation
 
+Install from crates.io with Cargo:
+
+```sh
+cargo install clawscope
+```
+
 ### From source
 
 ```bash
@@ -126,6 +132,17 @@ is not an error.
 
 - OpenClaw must be installed and have been run at least once
 - A current stable Rust toolchain (for building from source)
+
+## Release
+
+After CI passes on `master`, run [release.yml](.github/workflows/release.yml)
+with a `patch`, `minor`, or `major` bump. The workflow verifies the package,
+pushes the version commit and tag together, publishes to crates.io using
+OIDC Trusted Publishing, and creates a GitHub Release with generated notes.
+
+```sh
+gh workflow run release.yml --repo conao3/rust-clawscope --ref master -f version_bump=patch
+```
 
 ## License
 
