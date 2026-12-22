@@ -42,7 +42,7 @@ enum SessionCommand {
 #[derive(Args)]
 struct ListSessionsArgs {
     /// Path of the OpenClaw sessions.json (defaults to ~/.openclaw/agents/main/sessions/sessions.json)
-    #[arg(long)]
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
     sessions_file: Option<PathBuf>,
     /// Only include sessions with this status
     #[arg(long, value_enum)]

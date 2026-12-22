@@ -1,8 +1,14 @@
-use std::{ffi::OsString, fs};
+use std::{
+    ffi::OsString,
+    fs::File,
+    io::{self, Read},
+};
 
-use clap::{builder::ValueRange, Arg, Command};
+use clap::{builder::ValueRange, Arg, Command, ValueHint};
 
 use crate::error::{parameter, Result};
+
+const MAX_PARAMFILE_BYTES: u64 = 1024 * 1024;
 
 pub fn pascal_case(kebab: &str) -> String {
     kebab
@@ -17,22 +23,48 @@ pub fn pascal_case(kebab: &str) -> String {
         .collect()
 }
 
-fn expand_file_value(token: &str) -> Result<String> {
-    let (prefix, value) = match token.split_once('=') {
-        Some((name, value)) if name.starts_with("--") => (format!("{name}="), value),
-        _ => (String::new(), token),
-    };
-    match value.strip_prefix("file://") {
-        Some(path) => {
-            let content = fs::read_to_string(path).map_err(|error| {
-                parameter(format!(
-                    "Error parsing parameter: Unable to load paramfile {value}: {error}"
-                ))
-            })?;
-            Ok(format!("{prefix}{content}"))
-        }
-        None => Ok(token.to_string()),
+fn read_bounded<R: Read>(reader: R, label: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_PARAMFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            parameter(format!(
+                "Error parsing parameter: Unable to load paramfile {label}: {error}"
+            ))
+        })?;
+    if bytes.len() as u64 > MAX_PARAMFILE_BYTES {
+        return Err(parameter(format!(
+            "Error parsing parameter: Paramfile {label} exceeds maximum size of {MAX_PARAMFILE_BYTES} bytes"
+        )));
     }
+    let mut content = String::from_utf8(bytes).map_err(|error| {
+        parameter(format!(
+            "Error parsing parameter: Unable to load paramfile {label}: {error}"
+        ))
+    })?;
+    if content.ends_with('\n') {
+        content.pop();
+        if content.ends_with('\r') {
+            content.pop();
+        }
+    }
+    Ok(content)
+}
+
+fn expand_file_value(value: &str) -> Result<String> {
+    let Some(path) = value.strip_prefix("file://") else {
+        return Ok(value.to_string());
+    };
+    if path == "/dev/stdin" {
+        return read_bounded(io::stdin().lock(), value);
+    }
+    let file = File::open(path).map_err(|error| {
+        parameter(format!(
+            "Error parsing parameter: Unable to load paramfile {value}: {error}"
+        ))
+    })?;
+    read_bounded(file, value)
 }
 
 fn find_long<'a>(command: &'a Command, name: &str) -> Option<&'a Arg> {
@@ -51,18 +83,18 @@ fn value_range(arg: &Arg) -> ValueRange {
     })
 }
 
-/// Expands `file://` values and rewrites a trailing `help` on an operation into `--help`.
+fn should_expand_arg(arg: &Arg) -> bool {
+    arg.get_value_hint() != ValueHint::FilePath
+}
+
+/// Expands `file://` values on known options and rewrites a trailing `help` on an operation into `--help`.
 pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
-    let mut argv = Vec::new();
+    let mut argv = Vec::with_capacity(raw.len());
     for token in raw {
         let token = token
             .into_string()
             .map_err(|token| parameter(format!("argument is not UTF-8: {token:?}")))?;
-        argv.push(if argv.is_empty() {
-            token
-        } else {
-            expand_file_value(&token)?
-        });
+        argv.push(token);
     }
 
     let mut command = root;
@@ -73,8 +105,20 @@ pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
         if token == "--" {
             break;
         }
-        if let Some(name) = token.strip_prefix("--") {
-            if let Some(arg) = find_long(command, name) {
+        if let Some(rest) = token.strip_prefix("--") {
+            let (name, inline_value) = match rest.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (rest, None),
+            };
+            let Some(arg) = find_long(command, name) else {
+                break;
+            };
+            if let Some(value) = inline_value {
+                if should_expand_arg(arg) {
+                    let expanded = expand_file_value(value)?;
+                    argv[index] = format!("--{name}={expanded}");
+                }
+            } else {
                 let range = value_range(arg);
                 let mut taken = 0;
                 while range.takes_values()
@@ -89,8 +133,14 @@ pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
                 {
                     index += 1;
                     taken += 1;
+                    if should_expand_arg(arg) {
+                        argv[index] = expand_file_value(&argv[index])?;
+                    }
                 }
             }
+        } else if token.starts_with('-') && token != "-" {
+            // Unknown short option: leave rewriting to clap so it reports exit 252.
+            break;
         } else if !token.starts_with('-') {
             if let Some(subcommand) = command.find_subcommand(&token) {
                 command = subcommand;
@@ -107,10 +157,140 @@ pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::{ArgAction, ValueHint};
+
+    fn test_command() -> Command {
+        Command::new("clawscope")
+            .arg(
+                Arg::new("output")
+                    .long("output")
+                    .global(true)
+                    .num_args(1)
+                    .action(ArgAction::Set),
+            )
+            .arg(
+                Arg::new("debug")
+                    .long("debug")
+                    .global(true)
+                    .action(ArgAction::SetTrue),
+            )
+            .subcommand(
+                Command::new("session").subcommand(
+                    Command::new("list-sessions")
+                        .arg(
+                            Arg::new("sessions-file")
+                                .long("sessions-file")
+                                .num_args(1)
+                                .value_hint(ValueHint::FilePath),
+                        )
+                        .arg(Arg::new("status").long("status").num_args(1))
+                        .arg(Arg::new("limit").long("limit").num_args(1)),
+                ),
+            )
+    }
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
 
     #[test]
     fn pascal_case_joins_kebab_words() {
-        assert_eq!(pascal_case("manifest-file"), "ManifestFile");
-        assert_eq!(pascal_case("cc"), "Cc");
+        assert_eq!(pascal_case("sessions-file"), "SessionsFile");
+        assert_eq!(pascal_case("list-sessions"), "ListSessions");
+    }
+
+    #[test]
+    fn rewrites_trailing_help_only_without_unknown_flags() {
+        let mut root = test_command();
+        root.build();
+
+        let rewritten = prepare(
+            &root,
+            os_args(&["clawscope", "session", "list-sessions", "help"]),
+        )
+        .unwrap();
+        assert_eq!(
+            rewritten,
+            vec!["clawscope", "session", "list-sessions", "--help"]
+        );
+
+        let untouched = prepare(
+            &root,
+            os_args(&["clawscope", "session", "list-sessions", "--unknown", "help"]),
+        )
+        .unwrap();
+        assert_eq!(
+            untouched,
+            vec!["clawscope", "session", "list-sessions", "--unknown", "help"]
+        );
+
+        let after_double_dash = prepare(
+            &root,
+            os_args(&[
+                "clawscope",
+                "session",
+                "list-sessions",
+                "--",
+                "file:///nonexistent",
+                "help",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            after_double_dash,
+            vec![
+                "clawscope",
+                "session",
+                "list-sessions",
+                "--",
+                "file:///nonexistent",
+                "help"
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_file_expansion_for_filepath_hint_option() {
+        let mut root = test_command();
+        root.build();
+
+        let argv = prepare(
+            &root,
+            os_args(&[
+                "clawscope",
+                "session",
+                "list-sessions",
+                "--sessions-file",
+                "file:///nonexistent",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "clawscope",
+                "session",
+                "list-sessions",
+                "--sessions-file",
+                "file:///nonexistent"
+            ]
+        );
+    }
+
+    #[test]
+    fn read_bounded_strips_one_trailing_newline_and_enforces_limit() {
+        assert_eq!(read_bounded("active\n".as_bytes(), "test").unwrap(), "active");
+        assert_eq!(
+            read_bounded("active\r\n".as_bytes(), "test").unwrap(),
+            "active"
+        );
+        assert_eq!(
+            read_bounded("active\n\n".as_bytes(), "test").unwrap(),
+            "active\n"
+        );
+
+        let oversized = vec![b'a'; (MAX_PARAMFILE_BYTES + 1) as usize];
+        let err = read_bounded(oversized.as_slice(), "file:///big").unwrap_err();
+        assert_eq!(err.exit_code(), 252);
     }
 }
