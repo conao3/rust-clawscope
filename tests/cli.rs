@@ -1,6 +1,8 @@
+use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::Utc;
@@ -28,18 +30,35 @@ impl Fixture {
         }
     }
 
-    fn run(&self, contents: Option<&str>, options: &[&str]) -> Output {
+    fn write_sessions(&self, contents: Option<&str>) -> PathBuf {
         let path = self.0.join("sessions.json");
         match contents {
             Some(contents) => fs::write(&path, contents).unwrap(),
             None if path.exists() => fs::remove_file(&path).unwrap(),
             None => (),
         }
+        path
+    }
+
+    fn run(&self, contents: Option<&str>, options: &[&str]) -> Output {
+        let path = self.write_sessions(contents);
         Command::new(env!("CARGO_BIN_EXE_clawscope"))
             .env("HOME", &self.0)
             .args(["session", "list-sessions", "--sessions-file"])
             .arg(path)
             .args(options)
+            .output()
+            .unwrap()
+    }
+
+    fn run_raw<I, S>(&self, args: I) -> Output
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        Command::new(env!("CARGO_BIN_EXE_clawscope"))
+            .env("HOME", &self.0)
+            .args(args)
             .output()
             .unwrap()
     }
@@ -159,9 +178,9 @@ fn rejects_bad_inputs_with_the_established_exit_codes() {
 }
 
 #[test]
-fn aligns_wide_text_and_keeps_control_characters_out_of_human_output() {
+fn aligns_wide_text_and_keeps_control_and_bidi_characters_out_of_human_output() {
     let fixture = Fixture::new();
-    let controlled_key = "短\u{001b}\n\t";
+    let controlled_key = "短\u{001b}\n\t\u{202E}\u{2028}\u{009B}";
     let data = json!({
         "agent:日本語のセッション": {"updatedAt": 0},
         (controlled_key): {"updatedAt": 1},
@@ -177,18 +196,258 @@ fn aligns_wide_text_and_keeps_control_characters_out_of_human_output() {
     let text = fixture.run(Some(&data), &["--output", "text"]);
     assert!(text.status.success());
     let text = String::from_utf8(text.stdout).unwrap();
-    let rows: Vec<_> = text.lines().skip(2).collect();
-    assert_eq!(rows.len(), 2);
-    assert!(rows[0].contains(r"短\u{1b}\n\t"));
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[1].chars().all(|c| c == '-'));
+    let rows = &lines[2..];
+    assert!(rows[0].contains(r"短\u{1b}\n\t\u{202e}\u{2028}\u{9b}"));
     let columns: Vec<_> = rows
         .iter()
         .map(|row| row.split_once("stopped").unwrap().0.width())
         .collect();
     assert_eq!(columns[0], columns[1]);
+    let max_row_width = rows.iter().map(|row| row.width()).max().unwrap();
+    assert_eq!(lines[1].width(), max_row_width);
 
     let table = fixture.run(Some(&data), &["--output", "table"]);
     assert!(table.status.success());
     let table = String::from_utf8(table.stdout).unwrap();
-    assert!(table.contains(r"短\u{1b}\n\t"));
+    assert!(table.contains(r"短\u{1b}\n\t\u{202e}\u{2028}\u{9b}"));
     assert!(!table.contains('\u{001b}'));
+    assert!(!table.contains('\u{202E}'));
+    assert!(!table.contains('\u{2028}'));
+    assert!(!table.contains('\u{009B}'));
+
+    // Regression test for preserve_order: table rows must keep struct field order.
+    let key_pos = table.find("SessionKey").unwrap();
+    let status_pos = table.find("Status").unwrap();
+    let updated_pos = table.find("UpdatedAt").unwrap();
+    let active_pos = table.find("LastActive").unwrap();
+    assert!(key_pos < status_pos && status_pos < updated_pos && updated_pos < active_pos);
+}
+
+#[test]
+fn handles_help_version_and_unknown_flags() {
+    let fixture = Fixture::new();
+    for args in [
+        vec!["help"],
+        vec!["session", "help"],
+        vec!["session", "list-sessions", "help"],
+        vec!["--version"],
+    ] {
+        let output = fixture.run_raw(args);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(!output.stdout.is_empty());
+    }
+
+    let bare = fixture.run_raw(Vec::<&str>::new());
+    assert_eq!(bare.status.code(), Some(252));
+
+    let unknown_help = fixture.run_raw(["session", "list-sessions", "--unknown", "help"]);
+    assert_eq!(unknown_help.status.code(), Some(252));
+
+    let sessions_file_help = fixture.run_raw(["session", "list-sessions", "--sessions-file", "help"]);
+    assert_eq!(sessions_file_help.status.code(), Some(254));
+}
+
+#[test]
+fn resolves_default_path_and_handles_missing_or_empty_home() {
+    let fixture = Fixture::new();
+    let default_dir = fixture.0.join(".openclaw/agents/main/sessions");
+    fs::create_dir_all(&default_dir).unwrap();
+    fs::write(
+        default_dir.join("sessions.json"),
+        r#"{"agent:default": {"updatedAt": 1000}}"#,
+    )
+    .unwrap();
+
+    let ok = fixture.run_raw(["session", "list-sessions"]);
+    assert_eq!(
+        json_stdout(&ok)["Sessions"][0]["SessionKey"],
+        "agent:default"
+    );
+
+    let empty_home = Command::new(env!("CARGO_BIN_EXE_clawscope"))
+        .env("HOME", "")
+        .args(["session", "list-sessions"])
+        .output()
+        .unwrap();
+    assert_eq!(empty_home.status.code(), Some(255));
+    assert!(String::from_utf8_lossy(&empty_home.stderr).contains("HOME is not set or empty"));
+
+    let unset_home = Command::new(env!("CARGO_BIN_EXE_clawscope"))
+        .env_remove("HOME")
+        .args(["session", "list-sessions"])
+        .output()
+        .unwrap();
+    assert_eq!(unset_home.status.code(), Some(255));
+    assert!(String::from_utf8_lossy(&unset_home.stderr).contains("HOME is not set or empty"));
+}
+
+#[test]
+fn expands_paramfiles_and_stdin_with_safety_boundaries() {
+    let fixture = Fixture::new();
+    let recent = Utc::now().timestamp_millis();
+    let sessions = fixture.write_sessions(Some(
+        &json!({
+            "agent:active": {"updatedAt": recent},
+            "agent:stopped": {"updatedAt": 0},
+        })
+        .to_string(),
+    ));
+
+    let status_file = fixture.0.join("status.txt");
+    fs::write(&status_file, "active\n").unwrap();
+    let status_uri = format!("file://{}", status_file.display());
+
+    let by_arg = fixture.run_raw([
+        "session".to_string(),
+        "list-sessions".to_string(),
+        "--sessions-file".to_string(),
+        sessions.display().to_string(),
+        "--status".to_string(),
+        status_uri.clone(),
+    ]);
+    assert_eq!(
+        json_stdout(&by_arg)["Sessions"][0]["SessionKey"],
+        "agent:active"
+    );
+
+    let by_eq = fixture.run_raw([
+        "session".to_string(),
+        "list-sessions".to_string(),
+        "--sessions-file".to_string(),
+        sessions.display().to_string(),
+        format!("--status={status_uri}"),
+    ]);
+    assert_eq!(
+        json_stdout(&by_eq)["Sessions"][0]["SessionKey"],
+        "agent:active"
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_clawscope"))
+        .env("HOME", &fixture.0)
+        .args(["session", "list-sessions", "--sessions-file"])
+        .arg(&sessions)
+        .args(["--status", "file:///dev/stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"stopped\n")
+        .unwrap();
+    let from_stdin = child.wait_with_output().unwrap();
+    assert_eq!(
+        json_stdout(&from_stdin)["Sessions"][0]["SessionKey"],
+        "agent:stopped"
+    );
+
+    // --sessions-file has ValueHint::FilePath and must not expand file://.
+    let no_expand_file = fixture.run_raw([
+        "session",
+        "list-sessions",
+        "--sessions-file",
+        "file:///nonexistent",
+    ]);
+    assert_eq!(no_expand_file.status.code(), Some(254));
+
+    // Arguments after -- must not expand file://.
+    let after_dd = fixture.run_raw([
+        "session",
+        "list-sessions",
+        "--",
+        "file:///nonexistent",
+    ]);
+    assert_eq!(after_dd.status.code(), Some(252));
+
+    let missing_param = fixture.run_raw([
+        "session",
+        "list-sessions",
+        "--sessions-file",
+        sessions.to_str().unwrap(),
+        "--status",
+        "file:///nonexistent-paramfile",
+    ]);
+    assert_eq!(missing_param.status.code(), Some(252));
+
+    let oversized = fixture.0.join("oversized.txt");
+    fs::write(&oversized, vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    let oversized_out = fixture.run_raw([
+        "session".to_string(),
+        "list-sessions".to_string(),
+        "--sessions-file".to_string(),
+        sessions.display().to_string(),
+        "--status".to_string(),
+        format!("file://{}", oversized.display()),
+    ]);
+    assert_eq!(oversized_out.status.code(), Some(252));
+}
+
+#[test]
+fn debug_logs_raw_argv_without_exposing_expanded_values() {
+    let fixture = Fixture::new();
+    let sessions = fixture.write_sessions(Some(r#"{"agent:a":{"updatedAt":0}}"#));
+    let secret_file = fixture.0.join("limit.txt");
+    fs::write(&secret_file, "1\n").unwrap();
+    let limit_uri = format!("file://{}", secret_file.display());
+
+    let debug_out = fixture.run_raw([
+        "--debug".to_string(),
+        "session".to_string(),
+        "list-sessions".to_string(),
+        "--sessions-file".to_string(),
+        sessions.display().to_string(),
+        "--limit".to_string(),
+        limit_uri.clone(),
+    ]);
+    assert!(debug_out.status.success());
+    let stderr = String::from_utf8(debug_out.stderr).unwrap();
+    assert!(stderr.contains("debug: argv"));
+    assert!(stderr.contains("file://"));
+    assert!(stderr.contains("debug: sessions file"));
+
+    let false_positive = fixture.run_raw(["session", "list-sessions", "--sessions-file", "--debug"]);
+    assert_eq!(false_positive.status.code(), Some(252));
+    let fp_stderr = String::from_utf8(false_positive.stderr).unwrap();
+    assert!(!fp_stderr.contains("debug: argv"));
+}
+
+#[test]
+fn exits_zero_on_broken_pipe() {
+    let fixture = Fixture::new();
+    let sessions = fixture.write_sessions(Some(r#"{"agent:a":{"updatedAt":0}}"#));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_clawscope"))
+        .env("HOME", &fixture.0)
+        .args(["session", "list-sessions", "--sessions-file"])
+        .arg(&sessions)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_non_utf8_arguments_with_exit_252() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let fixture = Fixture::new();
+    let bad = OsString::from_vec(vec![0xFF, 0xFE]);
+    let output = Command::new(env!("CARGO_BIN_EXE_clawscope"))
+        .env("HOME", &fixture.0)
+        .args(["session", "list-sessions", "--status"])
+        .arg(bad)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(252));
 }
