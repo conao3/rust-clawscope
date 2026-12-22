@@ -3,7 +3,9 @@ mod grammar;
 mod output;
 mod sessions;
 
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, Command, CommandFactory, Parser, Subcommand};
+use std::ffi::OsString;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 
 use error::{other, Result};
@@ -51,8 +53,9 @@ struct ListSessionsArgs {
 }
 
 fn default_sessions_path() -> Result<PathBuf> {
-    let home = std::env::var("HOME")
-        .map_err(|_| other("HOME is not set; pass --sessions-file".to_string()))?;
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| other("HOME is not set or empty; pass --sessions-file".to_string()))?;
     Ok(PathBuf::from(home)
         .join(".openclaw")
         .join("agents")
@@ -61,9 +64,55 @@ fn default_sessions_path() -> Result<PathBuf> {
         .join("sessions.json"))
 }
 
+fn has_debug_flag(root: &Command, raw: &[OsString]) -> bool {
+    let mut command = root;
+    let mut index = 1;
+    while index < raw.len() {
+        let token = &raw[index];
+        if token == "--" {
+            break;
+        }
+        if token == "--debug" {
+            return true;
+        }
+        if let Some(text) = token.to_str() {
+            if let Some(name) = text.strip_prefix("--") {
+                if !name.contains('=') {
+                    if let Some(arg) = command
+                        .get_arguments()
+                        .find(|arg| arg.get_long() == Some(name))
+                    {
+                        if arg.get_action().takes_values() && index + 1 < raw.len() {
+                            index += 1;
+                        }
+                    }
+                }
+            } else if !text.starts_with('-') {
+                if let Some(subcommand) = command.find_subcommand(text) {
+                    command = subcommand;
+                }
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn write_stdout(output: &str) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    match stdout
+        .write_all(output.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(other(format!("Failed to write stdout: {error}"))),
+    }
+}
+
 fn main() {
     let code = match run() {
-        Ok(()) => 0,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error}");
             error.exit_code()
@@ -72,21 +121,21 @@ fn main() {
     std::process::exit(code);
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<i32> {
     let mut root = Cli::command();
     root.build();
-    let argv = grammar::prepare(&root, std::env::args_os().collect())?;
-    let debug = argv.iter().any(|token| token == "--debug");
-    if debug {
-        eprintln!("debug: argv {:?}", &argv[1..]);
+    let raw: Vec<OsString> = std::env::args_os().collect();
+    if has_debug_flag(&root, &raw) {
+        eprintln!("debug: argv {:?}", &raw[1..]);
     }
+    let argv = grammar::prepare(&root, raw)?;
 
     let cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
         Err(error) => {
             let code = if error.use_stderr() { 252 } else { 0 };
             let _ = error.print();
-            std::process::exit(code);
+            return Ok(code);
         }
     };
 
@@ -95,7 +144,7 @@ fn run() -> Result<()> {
         Some(path) => path,
         None => default_sessions_path()?,
     };
-    if debug {
+    if cli.debug {
         eprintln!("debug: sessions file {}", sessions_path.display());
     }
     let report = sessions::list(&sessions_path, args.status, args.limit)?;
@@ -106,6 +155,7 @@ fn run() -> Result<()> {
             if report.skipped == 1 { "entry" } else { "entries" },
         );
     }
-    print!("{}", sessions::render(report, cli.output)?);
-    Ok(())
+    let rendered = sessions::render(report, cli.output)?;
+    write_stdout(&rendered)?;
+    Ok(0)
 }
