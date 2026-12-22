@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 
-use error::{other, Result};
+use error::{Result, other};
 use output::OutputFormat;
 use sessions::Status;
 
@@ -152,7 +152,11 @@ fn run() -> Result<i32> {
         eprintln!(
             "warning: skipped {} invalid session {} (expected an integer updatedAt timestamp in milliseconds)",
             report.skipped,
-            if report.skipped == 1 { "entry" } else { "entries" },
+            if report.skipped == 1 {
+                "entry"
+            } else {
+                "entries"
+            },
         );
     }
     let rendered = sessions::render(report, cli.output)?;

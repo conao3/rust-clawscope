@@ -4,7 +4,7 @@ use clap::ValueEnum;
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use crate::error::{other, Result};
+use crate::error::{Result, other};
 
 fn is_unsafe_terminal_char(ch: char) -> bool {
     ch.is_control()

@@ -4,9 +4,9 @@ use std::{
     io::{self, Read},
 };
 
-use clap::{builder::ValueRange, Arg, Command, ValueHint};
+use clap::{Arg, Command, ValueHint, builder::ValueRange};
 
-use crate::error::{parameter, Result};
+use crate::error::{Result, parameter};
 
 const MAX_PARAMFILE_BYTES: u64 = 1024 * 1024;
 
@@ -279,7 +279,10 @@ mod tests {
 
     #[test]
     fn read_bounded_strips_one_trailing_newline_and_enforces_limit() {
-        assert_eq!(read_bounded("active\n".as_bytes(), "test").unwrap(), "active");
+        assert_eq!(
+            read_bounded("active\n".as_bytes(), "test").unwrap(),
+            "active"
+        );
         assert_eq!(
             read_bounded("active\r\n".as_bytes(), "test").unwrap(),
             "active"

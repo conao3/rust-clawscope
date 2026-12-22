@@ -6,12 +6,12 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use clap::ValueEnum;
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use unicode_width::UnicodeWidthStr;
 
-use crate::error::{other, target, Result};
-use crate::output::{self, sanitize_terminal_text, OutputFormat, Response};
+use crate::error::{Result, other, target};
+use crate::output::{self, OutputFormat, Response, sanitize_terminal_text};
 
 const ACTIVE_WINDOW_MS: i64 = 5 * 60 * 1000;
 const MAX_SESSIONS_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -610,8 +610,14 @@ mod tests {
             };
             let json = serde_json::Value::Object(entries).to_string();
 
-            let report =
-                parse(&json, Path::new("sessions.json"), now_ms, status_filter, limit).unwrap();
+            let report = parse(
+                &json,
+                Path::new("sessions.json"),
+                now_ms,
+                status_filter,
+                limit,
+            )
+            .unwrap();
 
             if let Some(limit) = limit {
                 assert!(
@@ -649,7 +655,14 @@ mod tests {
             }
 
             let text_out = render(
-                parse(&json, Path::new("sessions.json"), now_ms, status_filter, limit).unwrap(),
+                parse(
+                    &json,
+                    Path::new("sessions.json"),
+                    now_ms,
+                    status_filter,
+                    limit,
+                )
+                .unwrap(),
                 OutputFormat::Text,
             )
             .unwrap();
@@ -659,7 +672,14 @@ mod tests {
             );
 
             let table_out = render(
-                parse(&json, Path::new("sessions.json"), now_ms, status_filter, limit).unwrap(),
+                parse(
+                    &json,
+                    Path::new("sessions.json"),
+                    now_ms,
+                    status_filter,
+                    limit,
+                )
+                .unwrap(),
                 OutputFormat::Table,
             )
             .unwrap();

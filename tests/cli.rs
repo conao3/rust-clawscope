@@ -6,7 +6,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
@@ -103,10 +103,12 @@ fn recovers_valid_sessions_and_warns_on_stderr_only() {
     assert_eq!(rows[0]["SessionKey"], "agent:valid");
     assert_eq!(rows[0]["Status"], "stopped");
     assert_eq!(rows[0]["UpdatedAt"], "1970-01-01T00:00:00+00:00");
-    assert!(rows[0]["LastActive"]
-        .as_str()
-        .unwrap()
-        .ends_with(" days ago"));
+    assert!(
+        rows[0]["LastActive"]
+            .as_str()
+            .unwrap()
+            .ends_with(" days ago")
+    );
     let warning = String::from_utf8(output.stderr).unwrap();
     assert!(warning.contains("skipped 5 invalid session entries"));
     assert!(!warning.contains("agent:partial"));
@@ -246,7 +248,8 @@ fn handles_help_version_and_unknown_flags() {
     let unknown_help = fixture.run_raw(["session", "list-sessions", "--unknown", "help"]);
     assert_eq!(unknown_help.status.code(), Some(252));
 
-    let sessions_file_help = fixture.run_raw(["session", "list-sessions", "--sessions-file", "help"]);
+    let sessions_file_help =
+        fixture.run_raw(["session", "list-sessions", "--sessions-file", "help"]);
     assert_eq!(sessions_file_help.status.code(), Some(254));
 }
 
@@ -335,12 +338,7 @@ fn expands_paramfiles_and_stdin_with_safety_boundaries() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"stopped\n")
-        .unwrap();
+    child.stdin.take().unwrap().write_all(b"stopped\n").unwrap();
     let from_stdin = child.wait_with_output().unwrap();
     assert_eq!(
         json_stdout(&from_stdin)["Sessions"][0]["SessionKey"],
@@ -357,12 +355,7 @@ fn expands_paramfiles_and_stdin_with_safety_boundaries() {
     assert_eq!(no_expand_file.status.code(), Some(254));
 
     // Arguments after -- must not expand file://.
-    let after_dd = fixture.run_raw([
-        "session",
-        "list-sessions",
-        "--",
-        "file:///nonexistent",
-    ]);
+    let after_dd = fixture.run_raw(["session", "list-sessions", "--", "file:///nonexistent"]);
     assert_eq!(after_dd.status.code(), Some(252));
 
     let missing_param = fixture.run_raw([
@@ -411,7 +404,8 @@ fn debug_logs_raw_argv_without_exposing_expanded_values() {
     assert!(stderr.contains("file://"));
     assert!(stderr.contains("debug: sessions file"));
 
-    let false_positive = fixture.run_raw(["session", "list-sessions", "--sessions-file", "--debug"]);
+    let false_positive =
+        fixture.run_raw(["session", "list-sessions", "--sessions-file", "--debug"]);
     assert_eq!(false_positive.status.code(), Some(252));
     let fp_stderr = String::from_utf8(false_positive.stderr).unwrap();
     assert!(!fp_stderr.contains("debug: argv"));

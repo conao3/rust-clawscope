@@ -27,14 +27,15 @@ jobs:
           persist-credentials: false
 
       - uses: cachix/install-nix-action@v32.1.1
+
       - name: Check formatting
-        run: nix develop --command cargo fmt --all --check
+        run: nix fmt -- --ci
 
-      - name: Lint
-        run: nix develop --command cargo clippy --locked --all-targets -- -D warnings
+      - name: Run checks
+        run: nix develop --command make check
 
-      - name: Test
-        run: nix develop --command cargo test --locked
+      - name: Verify package
+        run: nix develop --command cargo package --locked
 
-      - name: Build
-        run: nix develop --command cargo build --locked
+      - name: Build Nix package
+        run: nix build --no-link

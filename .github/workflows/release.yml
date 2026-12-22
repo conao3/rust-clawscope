@@ -16,7 +16,7 @@ concurrency:
   group: release
 env:
   CRATE: clawscope
-  VERSION_FILES: Cargo.toml Cargo.lock flake.nix
+  VERSION_FILES: Cargo.toml Cargo.lock
   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
 defaults:
   run:
@@ -47,7 +47,7 @@ jobs:
           BUMP: ${{ inputs.version_bump }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          current=$(nix develop --command cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == env.CRATE) | .version')
+          current=$(nix develop --command cargo metadata --locked --no-deps --format-version 1 | jq -er --arg crate "$CRATE" '.packages[] | select(.name == $crate) | .version')
           IFS=. read -r major minor patch <<< "$current"
           case "$BUMP" in
             major) version="$((major + 1)).0.0" ;;
@@ -65,8 +65,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
-          sed -i -E "s/^([[:space:]]*)version = \".*\";/\1version = \"$VERSION\";/" flake.nix
-          nix develop --command cargo update --workspace
+          nix develop --command cargo update --workspace --offline
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           read -ra files <<< "$VERSION_FILES"
@@ -164,4 +163,4 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
-        run: gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$CRATE v$VERSION" --generate-notes
+        run: gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$CRATE v$VERSION" --generate-notes
