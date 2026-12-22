@@ -1,8 +1,37 @@
+use std::borrow::Cow;
+
 use clap::ValueEnum;
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
 use crate::error::{other, Result};
+
+fn is_unsafe_terminal_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+pub fn sanitize_terminal_text(value: &str) -> Cow<'_, str> {
+    if !value.chars().any(is_unsafe_terminal_char) {
+        return Cow::Borrowed(value);
+    }
+    let mut sanitized = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if is_unsafe_terminal_char(ch) {
+            sanitized.extend(ch.escape_default());
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    Cow::Owned(sanitized)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
@@ -99,7 +128,10 @@ fn cell_lines(value: &Value) -> Vec<String> {
         value => scalar(value),
     };
     let rendered = rendered.replace('\t', "    ");
-    let lines: Vec<String> = rendered.lines().map(str::to_string).collect();
+    let lines: Vec<String> = rendered
+        .lines()
+        .map(|line| sanitize_terminal_text(line).into_owned())
+        .collect();
     if lines.is_empty() {
         vec![String::new()]
     } else {
@@ -112,6 +144,8 @@ fn pad(value: &str, width: usize) -> String {
 }
 
 fn table(title: &str, value: &Value, out: &mut String) {
+    let title = sanitize_terminal_text(title);
+    let title = title.as_ref();
     match value {
         Value::Object(map) => {
             let rows: Vec<(String, Vec<String>)> = map
@@ -120,7 +154,7 @@ fn table(title: &str, value: &Value, out: &mut String) {
                     is_scalar(value)
                         || matches!(value, Value::Array(items) if items.iter().all(is_scalar))
                 })
-                .map(|(key, value)| (key.clone(), cell_lines(value)))
+                .map(|(key, value)| (sanitize_terminal_text(key).into_owned(), cell_lines(value)))
                 .collect();
             let key_width = rows.iter().map(|(key, _)| key.width()).max().unwrap_or(0);
             let value_width = rows
@@ -197,16 +231,16 @@ mod tests {
     #[test]
     fn text_puts_scalars_on_one_line_and_lists_under_their_key() {
         let value = json!({
-            "Channel": "email",
-            "Sealed": false,
-            "Attachments": [{"Path": "a.pdf", "Bytes": 3}],
-            "To": ["a@example.com", "b@example.com"],
+            "SessionKey": "agent:main:main",
+            "Active": false,
+            "Sessions": [{"SessionKey": "agent:sub", "Status": "stopped"}],
+            "Tags": ["main", "local"],
         });
         let mut out = String::new();
         text(&value, None, &mut out);
         assert_eq!(
             out,
-            "email\tFalse\nATTACHMENTS\ta.pdf\t3\nTO\ta@example.com\tb@example.com\n"
+            "agent:main:main\tFalse\nSESSIONS\tagent:sub\tstopped\nTAGS\tmain\tlocal\n"
         );
     }
 
