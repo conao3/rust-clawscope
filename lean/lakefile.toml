@@ -1,0 +1,14 @@
+name = "clawscope"
+defaultTargets = ["Clawscope", "Audit"]
+
+[[require]]
+name = "leanassay"
+git = "https://github.com/conao3/lean-leanassay"
+rev = "v0.4.0"
+
+[[lean_lib]]
+name = "Clawscope"
+
+[[lean_lib]]
+name = "Audit"
+globs = ["Audit.+"]

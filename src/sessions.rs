@@ -11,9 +11,13 @@ use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use unicode_width::UnicodeWidthStr;
 
 use crate::error::{Result, other, target};
-use crate::output::{self, OutputFormat, Response, sanitize_terminal_text};
+use crate::generated::clawscope as rules;
+use crate::grammar::pascal_case;
+use crate::output::{OutputFormat, render_json, render_table, sanitize_terminal_text};
 
-const ACTIVE_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// What a valid session entry holds, for warnings and errors about invalid ones.
+pub const EXPECTED_UPDATED_AT: &str =
+    "an updatedAt timestamp in milliseconds, at most 5 minutes in the future";
 const MAX_SESSIONS_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
@@ -24,18 +28,28 @@ pub enum Status {
 }
 
 impl Status {
-    fn from_age(age_ms: i64) -> Self {
-        if age_ms < ACTIVE_WINDOW_MS {
-            Self::Active
-        } else {
-            Self::Stopped
-        }
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
             Self::Stopped => "stopped",
+        }
+    }
+}
+
+impl From<rules::Status> for Status {
+    fn from(status: rules::Status) -> Self {
+        match status {
+            rules::Status::Active => Self::Active,
+            rules::Status::Stopped => Self::Stopped,
+        }
+    }
+}
+
+impl From<Status> for rules::Status {
+    fn from(status: Status) -> Self {
+        match status {
+            Status::Active => Self::Active,
+            Status::Stopped => Self::Stopped,
         }
     }
 }
@@ -78,8 +92,8 @@ impl<'de> de::Deserialize<'de> for OptionalUpdatedAt {
                 Ok(OptionalUpdatedAt(i64::try_from(value).ok()))
             }
 
-            fn visit_f64<E: de::Error>(self, _value: f64) -> std::result::Result<Self::Value, E> {
-                Ok(OptionalUpdatedAt(None))
+            fn visit_f64<E: de::Error>(self, value: f64) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalUpdatedAt(truncate_to_i64(value)))
             }
 
             fn visit_bool<E: de::Error>(self, _value: bool) -> std::result::Result<Self::Value, E> {
@@ -124,6 +138,13 @@ impl<'de> de::Deserialize<'de> for OptionalUpdatedAt {
 
         deserializer.deserialize_any(OptionalI64Visitor)
     }
+}
+
+/// Drops the fraction of a finite number, or returns `None` when the rest does not fit `i64`.
+fn truncate_to_i64(value: f64) -> Option<i64> {
+    // -2^63 is an f64 but i64::MAX is not, so the upper bound is the exclusive 2^63.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    (-LIMIT..LIMIT).contains(&value).then_some(value as i64)
 }
 
 struct SessionEntry(Option<DateTime<Utc>>);
@@ -263,9 +284,23 @@ fn read_sessions_file(path: &Path) -> Result<String> {
     })
 }
 
-pub fn list(path: &Path, status: Option<Status>, limit: Option<usize>) -> Result<Report> {
+/// Lists the sessions of the file, newest first. `on_skip` receives the raw key of every invalid
+/// entry in key order, also when there is no valid one and the call fails.
+pub fn list(
+    path: &Path,
+    status: Option<Status>,
+    limit: Option<usize>,
+    on_skip: impl FnMut(&str),
+) -> Result<Report> {
     let content = read_sessions_file(path)?;
-    parse(&content, path, Utc::now().timestamp_millis(), status, limit)
+    parse(
+        &content,
+        path,
+        Utc::now().timestamp_millis(),
+        status,
+        limit,
+        on_skip,
+    )
 }
 
 fn parse(
@@ -274,66 +309,61 @@ fn parse(
     now_ms: i64,
     status_filter: Option<Status>,
     limit: Option<usize>,
+    mut on_skip: impl FnMut(&str),
 ) -> Result<Report> {
     // The whole index must be a JSON object, but a bad entry should not hide valid ones.
     let SessionIndex(entries) = serde_json::from_str(content)
         .map_err(|error| target(format!("Failed to parse {}: {error}", path.display())))?;
     let total = entries.len();
-    let mut skipped = 0;
+    let mut skipped_keys = Vec::new();
     let mut sessions = Vec::new();
     for (key, updated_at) in entries {
-        let Some(updated_at) = updated_at else {
-            skipped += 1;
-            continue;
-        };
-        let age_ms = now_ms.saturating_sub(updated_at.timestamp_millis());
-        let status = Status::from_age(age_ms);
-        if status_filter.is_none() || status_filter == Some(status) {
-            sessions.push((updated_at, key, status, age_ms));
+        match updated_at.map(|time| time.timestamp_millis()) {
+            Some(updated_at) if rules::is_plausible(now_ms.into(), updated_at.into()) => {
+                sessions.push(rules::Entry {
+                    key,
+                    updated_at: updated_at.into(),
+                });
+            }
+            _ => skipped_keys.push(key),
         }
     }
 
+    skipped_keys.sort_unstable();
+    for key in &skipped_keys {
+        on_skip(key);
+    }
+    let skipped = skipped_keys.len();
     if total != 0 && skipped == total {
         let noun = if skipped == 1 { "entry" } else { "entries" };
         return Err(target(format!(
-            "Failed to parse {}: no valid sessions ({skipped} invalid {noun}); expected an integer updatedAt timestamp in milliseconds",
+            "Failed to parse {}: no valid sessions ({skipped} invalid {noun}); expected {EXPECTED_UPDATED_AT}",
             path.display()
         )));
     }
 
-    // With a shared clock, newest first also puts every active entry before stopped entries.
-    sessions.sort_unstable_by(|(time_a, key_a, ..), (time_b, key_b, ..)| {
-        time_b.cmp(time_a).then_with(|| key_a.cmp(key_b))
-    });
-    if let Some(limit) = limit {
-        sessions.truncate(limit);
-    }
-
-    Ok(Report {
-        sessions: sessions
-            .into_iter()
-            .map(|(updated_at, session_key, status, age_ms)| Summary {
-                session_key,
-                status,
+    let rows = rules::list_rows(
+        now_ms.into(),
+        status_filter.map(Into::into),
+        limit.map(|limit| (limit as u64).into()),
+        sessions,
+    );
+    let sessions = rows
+        .into_iter()
+        .map(|row| {
+            let updated_at = i64::try_from(row.updated_at)
+                .ok()
+                .and_then(DateTime::<Utc>::from_timestamp_millis)
+                .ok_or_else(|| other("a listed session has an invalid timestamp"))?;
+            Ok(Summary {
+                session_key: row.key,
+                status: row.status.into(),
                 updated_at: updated_at.to_rfc3339(),
-                last_active: relative_time(age_ms),
+                last_active: row.last_active,
             })
-            .collect(),
-        skipped,
-    })
-}
-
-fn relative_time(age_ms: i64) -> String {
-    let seconds = age_ms / 1000;
-    let (count, unit) = match seconds {
-        ..=5 => return "just now".to_string(),
-        6..=59 => (seconds, "second"),
-        60..=3599 => (seconds / 60, "minute"),
-        3600..=86399 => (seconds / 3600, "hour"),
-        _ => (seconds / 86400, "day"),
-    };
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {unit}{plural} ago")
+        })
+        .collect::<Result<_>>()?;
+    Ok(Report { sessions, skipped })
 }
 
 pub fn render(mut report: Report, format: OutputFormat) -> Result<String> {
@@ -343,13 +373,14 @@ pub fn render(mut report: Report, format: OutputFormat) -> Result<String> {
         }
     }
 
-    let text = (format == OutputFormat::Text).then(|| render_text(&report));
+    if format == OutputFormat::Text {
+        return Ok(render_text(&report));
+    }
     let value = serde_json::to_value(report).map_err(|error| other(error.to_string()))?;
-    output::render(
-        &crate::grammar::pascal_case("list-sessions"),
-        Response { value, text },
-        format,
-    )
+    if format == OutputFormat::Table {
+        return Ok(render_table(&pascal_case("list-sessions"), &value));
+    }
+    render_json(&value)
 }
 
 fn render_text(report: &Report) -> String {
@@ -390,6 +421,18 @@ fn render_text(report: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ACTIVE_WINDOW_MS: i64 = 5 * 60 * 1000;
+
+    fn parse(
+        content: &str,
+        path: &Path,
+        now_ms: i64,
+        status: Option<Status>,
+        limit: Option<usize>,
+    ) -> Result<Report> {
+        super::parse(content, path, now_ms, status, limit, |_| ())
+    }
 
     #[test]
     fn classifies_sessions_using_one_clock_and_orders_equal_times_by_key() {
@@ -443,7 +486,7 @@ mod tests {
             (86_400_000, "1 day ago"),
             (172_800_000, "2 days ago"),
         ] {
-            assert_eq!(relative_time(age_ms), expected);
+            assert_eq!(rules::relative_time(age_ms.into()), expected);
         }
     }
 
@@ -516,7 +559,7 @@ mod tests {
             min_valid - 1,
             max_valid + 1
         );
-        let report = parse(&json, Path::new("sessions.json"), 1_000, None, None).unwrap();
+        let report = parse(&json, Path::new("sessions.json"), max_valid, None, None).unwrap();
         assert_eq!(report.skipped, 2);
         let keys: Vec<&str> = report
             .sessions
@@ -524,6 +567,72 @@ mod tests {
             .map(|s| s.session_key.as_str())
             .collect();
         assert_eq!(keys, ["max", "epoch", "neg", "min"]);
+    }
+
+    #[test]
+    fn truncates_finite_numbers() {
+        for (value, expected) in [
+            (1.0, Some(1)),
+            (1e3, Some(1000)),
+            (1.9, Some(1)),
+            (-1.9, Some(-1)),
+            (-0.0, Some(0)),
+            (-9_223_372_036_854_775_808.0, Some(i64::MIN)),
+            (9_223_372_036_854_774_784.0, Some(9_223_372_036_854_774_784)),
+            (9_223_372_036_854_775_808.0, None),
+            (1e300, None),
+            (-1e300, None),
+        ] {
+            assert_eq!(truncate_to_i64(value), expected, "{value}");
+        }
+
+        let report = parse(
+            r#"{"a": {"updatedAt": 1.0}, "b": {"updatedAt": 2e3}, "c": {"updatedAt": 1e300}}"#,
+            Path::new("sessions.json"),
+            10_000,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.sessions[0].updated_at, "1970-01-01T00:00:02+00:00");
+        assert_eq!(
+            report.sessions[1].updated_at,
+            "1970-01-01T00:00:00.001+00:00"
+        );
+    }
+
+    #[test]
+    fn skips_timestamps_beyond_the_clock_skew_and_reports_their_keys() {
+        let mut skipped = Vec::new();
+        let report = super::parse(
+            r#"{
+                "z": {},
+                "beyond": {"updatedAt": 1300001},
+                "edge": {"updatedAt": 1300000},
+                "now": {"updatedAt": 1000000}
+            }"#,
+            Path::new("sessions.json"),
+            1_000_000,
+            None,
+            None,
+            |key| skipped.push(key.to_string()),
+        )
+        .unwrap();
+        assert_eq!(skipped, ["beyond", "z"]);
+        assert_eq!(report.skipped, 2);
+        let keys: Vec<&str> = report
+            .sessions
+            .iter()
+            .map(|session| session.session_key.as_str())
+            .collect();
+        assert_eq!(keys, ["edge", "now"]);
+        assert!(
+            report
+                .sessions
+                .iter()
+                .all(|session| session.last_active == "just now")
+        );
     }
 
     struct Lcg(u64);

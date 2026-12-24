@@ -221,6 +221,7 @@ fn aligns_wide_text_and_keeps_control_and_bidi_characters_out_of_human_output() 
     assert!(!table.contains('\u{009B}'));
 
     // Regression test for preserve_order: table rows must keep struct field order.
+    assert_eq!(table.matches("SessionKey").count(), 1, "{table}");
     let key_pos = table.find("SessionKey").unwrap();
     let status_pos = table.find("Status").unwrap();
     let updated_pos = table.find("UpdatedAt").unwrap();
@@ -285,6 +286,97 @@ fn resolves_default_path_and_handles_missing_or_empty_home() {
         .unwrap();
     assert_eq!(unset_home.status.code(), Some(255));
     assert!(String::from_utf8_lossy(&unset_home.stderr).contains("HOME is not set or empty"));
+}
+
+#[test]
+fn reads_the_sessions_of_the_selected_agent() {
+    let fixture = Fixture::new();
+    for agent in ["main", "work"] {
+        let dir = fixture.0.join(format!(".openclaw/agents/{agent}/sessions"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("sessions.json"),
+            json!({(format!("agent:{agent}")): {"updatedAt": 1000}}).to_string(),
+        )
+        .unwrap();
+    }
+    let name_file = fixture.0.join("agent.txt");
+    fs::write(&name_file, "work\n").unwrap();
+    let name_uri = format!("file://{}", name_file.display());
+
+    for (options, expected) in [
+        (vec![], "agent:main"),
+        (vec!["--agent", "main"], "agent:main"),
+        (vec!["--agent", "work"], "agent:work"),
+        (vec!["--agent", name_uri.as_str()], "agent:work"),
+    ] {
+        let output = fixture.run_raw([vec!["session", "list-sessions"], options].concat());
+        assert_eq!(json_stdout(&output)["Sessions"][0]["SessionKey"], expected);
+    }
+
+    let missing = fixture.run_raw(["session", "list-sessions", "--agent", "none"]);
+    assert_eq!(missing.status.code(), Some(254));
+
+    for name in ["", "..", "../main", "a/b"] {
+        let output = fixture.run_raw(["session", "list-sessions", "--agent", name]);
+        assert_eq!(output.status.code(), Some(252), "{name:?}");
+    }
+
+    let both = fixture.run(Some("{}"), &["--agent", "main"]);
+    assert_eq!(both.status.code(), Some(252));
+}
+
+#[test]
+fn reports_no_sessions_in_every_format() {
+    let fixture = Fixture::new();
+    let text = fixture.run(Some("{}"), &["--output", "text"]);
+    assert_eq!(String::from_utf8(text.stdout).unwrap().lines().count(), 2);
+
+    let table = fixture.run(Some("{}"), &["--output", "table"]);
+    assert_eq!(
+        String::from_utf8(table.stdout).unwrap(),
+        "\
+---------------------
+|   ListSessions    |
++----------+--------+
+| Sessions | (none) |
++----------+--------+
+"
+    );
+}
+
+#[test]
+fn names_skipped_sessions_only_with_debug() {
+    let fixture = Fixture::new();
+    let far_future = Utc::now().timestamp_millis() + 3_600_000;
+    let data = json!({
+        "agent:valid": {"updatedAt": 1e3},
+        "agent:future": {"updatedAt": far_future},
+        "agent:bad\u{001b}\u{202E}": {},
+    })
+    .to_string();
+
+    let quiet = fixture.run(Some(&data), &[]);
+    let report = json_stdout(&quiet);
+    assert_eq!(report["Sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        report["Sessions"][0]["UpdatedAt"],
+        "1970-01-01T00:00:01+00:00"
+    );
+    let stderr = String::from_utf8(quiet.stderr).unwrap();
+    assert!(stderr.contains("skipped 2 invalid session entries"));
+    assert!(!stderr.contains("agent:"));
+
+    let debug = fixture.run(Some(&data), &["--debug"]);
+    assert_eq!(json_stdout(&debug), report);
+    let stderr = String::from_utf8(debug.stderr).unwrap();
+    assert!(
+        stderr.contains("debug: skipped agent:bad\\u{1b}\\u{202e}\ndebug: skipped agent:future\n")
+    );
+
+    let none_valid = fixture.run(Some(r#"{"agent:bad": {}}"#), &["--debug"]);
+    assert_eq!(none_valid.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&none_valid.stderr).contains("debug: skipped agent:bad\n"));
 }
 
 #[test]

@@ -1,16 +1,12 @@
-mod error;
-mod grammar;
-mod output;
-mod sessions;
-
 use clap::{Args, Command, CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 
-use error::{Result, other};
-use output::OutputFormat;
-use sessions::Status;
+use clawscope::error::{Result, other};
+use clawscope::output::{OutputFormat, sanitize_terminal_text};
+use clawscope::sessions::{self, Status};
+use clawscope::{agent, grammar};
 
 #[derive(Parser)]
 #[command(name = "clawscope", about = "Inspect OpenClaw agent sessions", version)]
@@ -41,8 +37,11 @@ enum SessionCommand {
 
 #[derive(Args)]
 struct ListSessionsArgs {
-    /// Path of the OpenClaw sessions.json (defaults to ~/.openclaw/agents/main/sessions/sessions.json)
-    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    /// OpenClaw agent whose ~/.openclaw/agents/<NAME>/sessions/sessions.json is read
+    #[arg(long, value_name = "NAME", default_value = agent::DEFAULT, value_parser = agent::parse_name)]
+    agent: String,
+    /// Path of the OpenClaw sessions.json to read instead of the file of an agent
+    #[arg(long, value_hint = clap::ValueHint::FilePath, conflicts_with = "agent")]
     sessions_file: Option<PathBuf>,
     /// Only include sessions with this status
     #[arg(long, value_enum)]
@@ -52,16 +51,11 @@ struct ListSessionsArgs {
     limit: Option<usize>,
 }
 
-fn default_sessions_path() -> Result<PathBuf> {
+fn agent_sessions_path(agent: &str) -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .ok_or_else(|| other("HOME is not set or empty; pass --sessions-file".to_string()))?;
-    Ok(PathBuf::from(home)
-        .join(".openclaw")
-        .join("agents")
-        .join("main")
-        .join("sessions")
-        .join("sessions.json"))
+    Ok(agent::sessions_path(&PathBuf::from(home), agent))
 }
 
 fn has_debug_flag(root: &Command, raw: &[OsString]) -> bool {
@@ -77,20 +71,19 @@ fn has_debug_flag(root: &Command, raw: &[OsString]) -> bool {
         }
         if let Some(text) = token.to_str() {
             if let Some(name) = text.strip_prefix("--") {
-                if !name.contains('=') {
-                    if let Some(arg) = command
+                if !name.contains('=')
+                    && let Some(arg) = command
                         .get_arguments()
                         .find(|arg| arg.get_long() == Some(name))
-                    {
-                        if arg.get_action().takes_values() && index + 1 < raw.len() {
-                            index += 1;
-                        }
-                    }
+                    && arg.get_action().takes_values()
+                    && index + 1 < raw.len()
+                {
+                    index += 1;
                 }
-            } else if !text.starts_with('-') {
-                if let Some(subcommand) = command.find_subcommand(text) {
-                    command = subcommand;
-                }
+            } else if !text.starts_with('-')
+                && let Some(subcommand) = command.find_subcommand(text)
+            {
+                command = subcommand;
             }
         }
         index += 1;
@@ -142,21 +135,26 @@ fn run() -> Result<i32> {
     let Commands::Session(SessionCommand::List(args)) = cli.command;
     let sessions_path = match args.sessions_file {
         Some(path) => path,
-        None => default_sessions_path()?,
+        None => agent_sessions_path(&args.agent)?,
     };
     if cli.debug {
         eprintln!("debug: sessions file {}", sessions_path.display());
     }
-    let report = sessions::list(&sessions_path, args.status, args.limit)?;
+    let report = sessions::list(&sessions_path, args.status, args.limit, |key| {
+        if cli.debug {
+            eprintln!("debug: skipped {}", sanitize_terminal_text(key));
+        }
+    })?;
     if report.skipped > 0 {
         eprintln!(
-            "warning: skipped {} invalid session {} (expected an integer updatedAt timestamp in milliseconds)",
+            "warning: skipped {} invalid session {} (expected {})",
             report.skipped,
             if report.skipped == 1 {
                 "entry"
             } else {
                 "entries"
             },
+            sessions::EXPECTED_UPDATED_AT,
         );
     }
     let rendered = sessions::render(report, cli.output)?;

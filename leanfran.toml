@@ -1,0 +1,6 @@
+[[generate]]
+lang = "rust"
+lake-dir = "lean"
+output-dir = "src/generated"
+path = "crate::generated"
+modules = ["Clawscope"]

@@ -40,33 +40,19 @@ pub enum OutputFormat {
     Table,
 }
 
-pub struct Response {
-    pub value: Value,
-    pub text: Option<String>,
+/// Renders `value` as pretty JSON with a trailing newline.
+pub fn render_json(value: &Value) -> Result<String> {
+    let mut out = serde_json::to_string_pretty(value).map_err(|error| other(error.to_string()))?;
+    out.push('\n');
+    Ok(out)
 }
 
-pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<String> {
-    Ok(match format {
-        OutputFormat::Json => {
-            let mut out = serde_json::to_string_pretty(&response.value)
-                .map_err(|error| other(error.to_string()))?;
-            out.push('\n');
-            out
-        }
-        OutputFormat::Text => match response.text {
-            Some(text) => text,
-            None => {
-                let mut out = String::new();
-                text(&response.value, None, &mut out);
-                out
-            }
-        },
-        OutputFormat::Table => {
-            let mut out = String::new();
-            table(title, &response.value, &mut out);
-            out
-        }
-    })
+/// Renders `value` as titled boxes. A list of objects that share the same flat fields becomes one
+/// table with a column per field.
+pub fn render_table(title: &str, value: &Value) -> String {
+    let mut out = String::new();
+    table(title, value, &mut out);
+    out
 }
 
 fn scalar(value: &Value) -> String {
@@ -83,47 +69,16 @@ fn is_scalar(value: &Value) -> bool {
     !matches!(value, Value::Array(_) | Value::Object(_))
 }
 
-fn line(label: Option<&str>, values: Vec<String>, out: &mut String) {
-    let mut fields = Vec::new();
-    if let Some(label) = label {
-        fields.push(label.to_uppercase());
-    }
-    fields.extend(values);
-    out.push_str(&fields.join("\t"));
-    out.push('\n');
-}
-
-fn text(value: &Value, label: Option<&str>, out: &mut String) {
+fn is_cell(value: &Value) -> bool {
     match value {
-        Value::Object(map) => {
-            let scalars: Vec<String> = map
-                .values()
-                .filter(|value| is_scalar(value))
-                .map(scalar)
-                .collect();
-            if !scalars.is_empty() {
-                line(label, scalars, out);
-            }
-            for (key, value) in map.iter().filter(|(_, value)| !is_scalar(value)) {
-                text(value, Some(key), out);
-            }
-        }
-        Value::Array(items) if items.iter().all(is_scalar) => {
-            if !items.is_empty() {
-                line(label, items.iter().map(scalar).collect(), out);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                text(item, label, out);
-            }
-        }
-        value => line(label, vec![scalar(value)], out),
+        Value::Array(items) => items.iter().all(is_scalar),
+        value => is_scalar(value),
     }
 }
 
 fn cell_lines(value: &Value) -> Vec<String> {
     let rendered = match value {
+        Value::Array(items) if items.is_empty() => "(none)".to_string(),
         Value::Array(items) => items.iter().map(scalar).collect::<Vec<_>>().join("\n"),
         value => scalar(value),
     };
@@ -143,6 +98,91 @@ fn pad(value: &str, width: usize) -> String {
     format!("{value}{}", " ".repeat(width.saturating_sub(value.width())))
 }
 
+/// The lines of every cell of a table row.
+type Row = Vec<Vec<String>>;
+
+/// Splits a list of objects into a header and rows of cells, if every object has the same keys in
+/// the same order and holds only cell values.
+fn uniform_rows(items: &[Value]) -> Option<(Vec<String>, Vec<Row>)> {
+    let first = items.first()?.as_object()?;
+    if first.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        let map = item.as_object()?;
+        if !map.keys().eq(first.keys()) || !map.values().all(is_cell) {
+            return None;
+        }
+        rows.push(map.values().map(cell_lines).collect());
+    }
+    let header = first
+        .keys()
+        .map(|key| sanitize_terminal_text(key).into_owned())
+        .collect();
+    Some((header, rows))
+}
+
+fn title_bar(title: &str, inner: usize, out: &mut String) {
+    let left = (inner - title.width()) / 2;
+    out.push_str(&format!("{}\n", "-".repeat(inner + 2)));
+    out.push_str(&format!(
+        "|{}{title}{}|\n",
+        " ".repeat(left),
+        " ".repeat(inner - title.width() - left)
+    ));
+}
+
+fn column_table(title: &str, header: &[String], rows: &[Row], out: &mut String) {
+    let mut widths: Vec<usize> = header.iter().map(|name| name.width()).collect();
+    for row in rows {
+        for (width, lines) in widths.iter_mut().zip(row) {
+            *width = lines
+                .iter()
+                .map(|line| line.width())
+                .fold(*width, usize::max);
+        }
+    }
+    let natural = widths.iter().map(|width| width + 3).sum::<usize>() - 1;
+    let inner = natural.max(title.width() + 2);
+    if let Some(last) = widths.last_mut() {
+        *last += inner - natural;
+    }
+
+    let border = format!(
+        "+{}+\n",
+        widths
+            .iter()
+            .map(|width| "-".repeat(width + 2))
+            .collect::<Vec<_>>()
+            .join("+")
+    );
+    let line = |cells: Vec<&str>| {
+        let cells: Vec<String> = cells
+            .iter()
+            .zip(&widths)
+            .map(|(cell, width)| pad(cell, *width))
+            .collect();
+        format!("| {} |\n", cells.join(" | "))
+    };
+
+    title_bar(title, inner, out);
+    out.push_str(&border);
+    out.push_str(&line(header.iter().map(String::as_str).collect()));
+    out.push_str(&border);
+    for row in rows {
+        let height = row.iter().map(Vec::len).max().unwrap_or(0);
+        for index in 0..height {
+            out.push_str(&line(
+                row.iter()
+                    .map(|lines| lines.get(index).map_or("", String::as_str))
+                    .collect(),
+            ));
+        }
+    }
+    out.push_str(&border);
+}
+
 fn table(title: &str, value: &Value, out: &mut String) {
     let title = sanitize_terminal_text(title);
     let title = title.as_ref();
@@ -150,10 +190,7 @@ fn table(title: &str, value: &Value, out: &mut String) {
         Value::Object(map) => {
             let rows: Vec<(String, Vec<String>)> = map
                 .iter()
-                .filter(|(_, value)| {
-                    is_scalar(value)
-                        || matches!(value, Value::Array(items) if items.iter().all(is_scalar))
-                })
+                .filter(|(_, value)| is_cell(value))
                 .map(|(key, value)| (sanitize_terminal_text(key).into_owned(), cell_lines(value)))
                 .collect();
             let key_width = rows.iter().map(|(key, _)| key.width()).max().unwrap_or(0);
@@ -164,14 +201,7 @@ fn table(title: &str, value: &Value, out: &mut String) {
                 .unwrap_or(0);
             let inner = (key_width + value_width + 5).max(title.width() + 2);
             let value_width = inner - key_width - 5;
-            out.push_str(&format!("{}\n", "-".repeat(inner + 2)));
-            let left = (inner - title.width()) / 2;
-            out.push_str(&format!(
-                "|{}{}{}|\n",
-                " ".repeat(left),
-                title,
-                " ".repeat(inner - title.width() - left)
-            ));
+            title_bar(title, inner, out);
             let border = format!(
                 "+{}+{}+\n",
                 "-".repeat(key_width + 2),
@@ -191,17 +221,17 @@ fn table(title: &str, value: &Value, out: &mut String) {
                 }
                 out.push_str(&border);
             }
-            for (key, value) in map.iter().filter(|(_, value)| match value {
-                Value::Object(_) => true,
-                Value::Array(items) => !items.iter().all(is_scalar),
-                _ => false,
-            }) {
+            for (key, value) in map.iter().filter(|(_, value)| !is_cell(value)) {
                 table(key, value, out);
             }
         }
-        Value::Array(items) if !items.iter().all(is_scalar) => {
-            for item in items {
-                table(title, item, out);
+        Value::Array(items) if !is_cell(value) => {
+            if let Some((header, rows)) = uniform_rows(items) {
+                column_table(title, &header, &rows, out);
+            } else {
+                for item in items {
+                    table(title, item, out);
+                }
             }
         }
         value => {
@@ -229,25 +259,54 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn text_puts_scalars_on_one_line_and_lists_under_their_key() {
-        let value = json!({
-            "SessionKey": "agent:main:main",
-            "Active": false,
-            "Sessions": [{"SessionKey": "agent:sub", "Status": "stopped"}],
-            "Tags": ["main", "local"],
-        });
-        let mut out = String::new();
-        text(&value, None, &mut out);
+    fn table_puts_uniform_objects_in_one_table_with_a_column_per_field() {
+        let out = render_table(
+            "ListItems",
+            &json!({"Items": [
+                {"Name": "日本", "Tags": ["x", "y"]},
+                {"Name": "b", "Tags": []},
+            ]}),
+        );
         assert_eq!(
             out,
-            "agent:main:main\tFalse\nSESSIONS\tagent:sub\tstopped\nTAGS\tmain\tlocal\n"
+            "\
+-------------
+| ListItems |
+-----------------
+|     Items     |
++------+--------+
+| Name | Tags   |
++------+--------+
+| 日本 | x      |
+|      | y      |
+| b    | (none) |
++------+--------+
+"
         );
     }
 
     #[test]
+    fn table_widens_the_last_column_to_fit_the_title() {
+        let out = render_table("A long title", &json!([{"A": 1, "B": 2}]));
+        let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
+        assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{out}");
+    }
+
+    #[test]
+    fn table_keeps_one_box_per_object_when_fields_differ() {
+        for items in [
+            json!([{"A": 1}, {"B": 2}]),
+            json!([{"A": 1}, {"A": {"C": 2}}]),
+            json!([{"A": 1, "B": 2}, {"B": 2, "A": 1}]),
+        ] {
+            let out = render_table("Items", &items);
+            assert_eq!(out.matches("Items").count(), 2, "{out}");
+        }
+    }
+
+    #[test]
     fn table_aligns_wide_characters() {
-        let mut out = String::new();
-        table("Review", &json!({"Body": "本文\nab"}), &mut out);
+        let out = render_table("Review", &json!({"Body": "本文\nab"}));
         let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
         assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{out}");
     }

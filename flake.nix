@@ -39,6 +39,32 @@
               "rust-analyzer"
             ];
           };
+          leanfran = pkgs.stdenv.mkDerivation (finalAttrs: {
+            pname = "leanfran";
+            version = cargoToml.dependencies.leanfran.version;
+            src = pkgs.fetchFromGitHub {
+              owner = "conao3";
+              repo = "lean-leanfran";
+              tag = "v${finalAttrs.version}";
+              hash = "sha256-jgM/VXf89mbqIbVv2n2QGuMpSPNjpnfUXqhfwCHgOk4=";
+            };
+            nativeBuildInputs = [
+              pkgs.lean4
+              pkgs.makeWrapper
+            ];
+            buildPhase = ''
+              runHook preBuild
+              lake build leanfran
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              install -Dm755 .lake/build/bin/leanfran $out/bin/leanfran
+              wrapProgram $out/bin/leanfran --set-default LEAN_SYSROOT ${pkgs.lean4}
+              runHook postInstall
+            '';
+            meta.mainProgram = "leanfran";
+          });
         in
         {
           _module.args.pkgs = import inputs.nixpkgs {
@@ -53,17 +79,21 @@
               enable = true;
               package = rustToolchain;
             };
+            settings.global.excludes = [ "src/generated/*" ];
           };
 
           devShells.default = pkgs.mkShell {
             buildInputs = [
               rustToolchain
+              leanfran
               pkgs.git
+              pkgs.lean4
             ];
 
             shellHook = ''
               echo >&2 "clawscope dev shell"
-              echo >&2 "  make check    - format check, clippy, test, build, package"
+              echo >&2 "  make check    - format check, Lean proofs, clippy, test, build, package"
+              echo >&2 "  make generate - regenerate src/generated from lean/"
               echo >&2 "  cargo test    - run tests"
               echo >&2 "  cargo run -- session list-sessions --output text  - list sessions"
             '';
