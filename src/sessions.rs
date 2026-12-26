@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -254,34 +254,53 @@ impl<'de> de::Deserialize<'de> for SessionIndex {
     }
 }
 
-fn read_sessions_file(path: &Path) -> Result<String> {
-    let file = File::open(path).map_err(|error| {
-        target(format!(
-            "Failed to read sessions file: {}: {error}",
-            path.display()
-        ))
-    })?;
-    let mut bytes = Vec::new();
-    file.take(MAX_SESSIONS_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            target(format!(
-                "Failed to read sessions file: {}: {error}",
-                path.display()
-            ))
-        })?;
-    if bytes.len() as u64 > MAX_SESSIONS_FILE_BYTES {
-        return Err(target(format!(
-            "Failed to read sessions file: {}: exceeds maximum size of {MAX_SESSIONS_FILE_BYTES} bytes",
-            path.display()
-        )));
+// Ignored JSON strings can contain unchecked bytes. Validate the entire stream,
+// carrying an incomplete UTF-8 character across reads.
+struct CheckedInput<R> {
+    inner: R,
+    pending: Vec<u8>,
+    offset: usize,
+    invalid: Option<String>,
+}
+
+impl<R: Read> Read for CheckedInput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if self.invalid.is_some() || buf.is_empty() {
+            return Ok(n);
+        }
+        let bytes = if self.pending.is_empty() {
+            &buf[..n]
+        } else {
+            self.pending.extend_from_slice(&buf[..n]);
+            &self.pending[..]
+        };
+        match str::from_utf8(bytes) {
+            Ok(_) => {
+                self.offset += bytes.len();
+                self.pending.clear();
+            }
+            Err(e) => {
+                self.offset += e.valid_up_to();
+                if let Some(len) = e.error_len() {
+                    self.invalid = Some(format!(
+                        "invalid utf-8 sequence of {len} bytes from index {}",
+                        self.offset
+                    ));
+                } else if n == 0 {
+                    self.invalid = Some(format!(
+                        "incomplete utf-8 byte sequence from index {}",
+                        self.offset
+                    ));
+                } else if self.pending.is_empty() {
+                    self.pending.extend_from_slice(&buf[e.valid_up_to()..n]);
+                } else {
+                    self.pending.drain(..e.valid_up_to());
+                }
+            }
+        }
+        Ok(n)
     }
-    String::from_utf8(bytes).map_err(|error| {
-        target(format!(
-            "Failed to read sessions file: {}: {error}",
-            path.display()
-        ))
-    })
 }
 
 /// Lists the sessions of the file, newest first. `on_skip` receives the raw key of every invalid
@@ -292,11 +311,16 @@ pub fn list(
     limit: Option<usize>,
     on_skip: impl FnMut(&str),
 ) -> Result<Report> {
-    let content = read_sessions_file(path)?;
+    let file = File::open(path).map_err(|error| {
+        target(format!(
+            "Failed to read sessions file: {}: {error}",
+            path.display()
+        ))
+    })?;
     parse(
-        &content,
+        file,
         path,
-        Utc::now().timestamp_millis(),
+        || Utc::now().timestamp_millis(),
         status,
         limit,
         on_skip,
@@ -304,16 +328,44 @@ pub fn list(
 }
 
 fn parse(
-    content: &str,
+    content: impl Read,
     path: &Path,
-    now_ms: i64,
+    now_ms: impl FnOnce() -> i64,
     status_filter: Option<Status>,
     limit: Option<usize>,
     mut on_skip: impl FnMut(&str),
 ) -> Result<Report> {
-    // The whole index must be a JSON object, but a bad entry should not hide valid ones.
-    let SessionIndex(entries) = serde_json::from_str(content)
-        .map_err(|error| target(format!("Failed to parse {}: {error}", path.display())))?;
+    let read_error = |error: String| {
+        target(format!(
+            "Failed to read sessions file: {}: {error}",
+            path.display()
+        ))
+    };
+    let mut input = CheckedInput {
+        inner: content.take(MAX_SESSIONS_FILE_BYTES + 1),
+        pending: Vec::new(),
+        offset: 0,
+        invalid: None,
+    };
+    let result = serde_json::from_reader(BufReader::new(&mut input));
+    if let Err(error) = &result {
+        if error.is_io() {
+            return Err(read_error(error.to_string()));
+        }
+        // Size and encoding errors take precedence over an early syntax error.
+        io::copy(&mut input, &mut io::sink()).map_err(|e| read_error(e.to_string()))?;
+    }
+    if input.inner.limit() == 0 {
+        return Err(read_error(format!(
+            "exceeds maximum size of {MAX_SESSIONS_FILE_BYTES} bytes"
+        )));
+    }
+    if let Some(error) = input.invalid {
+        return Err(read_error(error));
+    }
+    let SessionIndex(entries) =
+        result.map_err(|error| target(format!("Failed to parse {}: {error}", path.display())))?;
+    let now_ms = now_ms();
     let total = entries.len();
     let mut skipped_keys = Vec::new();
     let mut sessions = Vec::new();
@@ -424,6 +476,26 @@ mod tests {
 
     const ACTIVE_WINDOW_MS: i64 = 5 * 60 * 1000;
 
+    #[test]
+    fn validates_utf8_across_short_reads() {
+        for bytes in ["a🌍水b".as_bytes(), b"a\xf0\x90\x80!", b"a\xe2\x82"] {
+            for width in 1..=bytes.len() {
+                let mut input = CheckedInput {
+                    inner: bytes,
+                    pending: Vec::new(),
+                    offset: 0,
+                    invalid: None,
+                };
+                let mut buffer = vec![0; width];
+                while input.read(&mut buffer).unwrap() != 0 {}
+                assert_eq!(
+                    input.invalid,
+                    str::from_utf8(bytes).err().map(|e| e.to_string())
+                );
+            }
+        }
+    }
+
     fn parse(
         content: &str,
         path: &Path,
@@ -431,7 +503,7 @@ mod tests {
         status: Option<Status>,
         limit: Option<usize>,
     ) -> Result<Report> {
-        super::parse(content, path, now_ms, status, limit, |_| ())
+        super::parse(content.as_bytes(), path, || now_ms, status, limit, |_| ())
     }
 
     #[test]
@@ -611,9 +683,10 @@ mod tests {
                 "beyond": {"updatedAt": 1300001},
                 "edge": {"updatedAt": 1300000},
                 "now": {"updatedAt": 1000000}
-            }"#,
+            }"#
+            .as_bytes(),
             Path::new("sessions.json"),
-            1_000_000,
+            || 1_000_000,
             None,
             None,
             |key| skipped.push(key.to_string()),

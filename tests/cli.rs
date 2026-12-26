@@ -537,3 +537,51 @@ fn rejects_non_utf8_arguments_with_exit_252() {
         .unwrap();
     assert_eq!(output.status.code(), Some(252));
 }
+
+#[test]
+fn sessions_size_limit_takes_precedence_over_invalid_input() {
+    let fixture = Fixture::new();
+    let path = fixture.write_sessions(Some("{}"));
+    let run = || {
+        fixture.run_raw([
+            OsStr::new("session"),
+            OsStr::new("list-sessions"),
+            OsStr::new("--sessions-file"),
+            path.as_os_str(),
+        ])
+    };
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let cap = 64 * 1024 * 1024;
+    file.set_len(cap).unwrap();
+    let at_limit = run();
+    assert_eq!(at_limit.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&at_limit.stderr).contains("Failed to parse"));
+    file.write_all(&[0xff]).unwrap();
+    let oversized = run();
+    assert_eq!(oversized.status.code(), Some(254));
+    assert!(
+        String::from_utf8_lossy(&oversized.stderr)
+            .contains("exceeds maximum size of 67108864 bytes")
+    );
+}
+
+#[test]
+fn sessions_validate_utf8_in_ignored_fields_and_after_syntax_errors() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("sessions.json");
+    for bytes in [
+        b"{\"a\":{\"updatedAt\":1,\"ignored\":\"\xff\"}}".as_slice(),
+        b"!\xf0\x90",
+    ] {
+        fs::write(&path, bytes).unwrap();
+        let out = fixture.run_raw([
+            OsStr::new("session"),
+            OsStr::new("list-sessions"),
+            OsStr::new("--sessions-file"),
+            path.as_os_str(),
+        ]);
+        assert_eq!(out.status.code(), Some(254));
+        let error = str::from_utf8(bytes).unwrap_err().to_string();
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&error));
+    }
+}
