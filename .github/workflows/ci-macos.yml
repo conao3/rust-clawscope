@@ -1,0 +1,45 @@
+name: CI (macOS)
+
+'on':
+  schedule:
+    - cron: "7 4 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: '2'
+  RUST_TEST_THREADS: '2'
+
+jobs:
+  ci:
+    name: Rust checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@v32.1.1
+
+      - name: Check formatting
+        run: nix fmt -- --ci
+
+      - name: Run checks
+        run: nix develop --command make check
+
+      - name: Verify package
+        run: nix develop --command cargo package --locked
+
+      - name: Build Nix package
+        run: nix build --no-link
