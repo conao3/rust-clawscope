@@ -10,10 +10,11 @@ use serde::Serialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use unicode_width::UnicodeWidthStr;
 
-use crate::error::{Result, other, target};
+use crate::error::{Error, Result, other, target};
 use crate::generated::clawscope as rules;
 use crate::grammar::pascal_case;
 use crate::output::{OutputFormat, render_json, render_table, sanitize_terminal_text};
+use crate::stream::{StreamError, WINDOW_BYTES, read_object};
 
 /// What a valid session entry holds, for warnings and errors about invalid ones.
 pub const EXPECTED_UPDATED_AT: &str =
@@ -147,6 +148,29 @@ fn truncate_to_i64(value: f64) -> Option<i64> {
     (-LIMIT..LIMIT).contains(&value).then_some(value as i64)
 }
 
+/// Whether a field name is `updatedAt`, without a copy of the name.
+struct IsUpdatedAt(bool);
+
+impl<'de> de::Deserialize<'de> for IsUpdatedAt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct NameVisitor;
+
+        impl Visitor<'_> for NameVisitor {
+            type Value = IsUpdatedAt;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a field name")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(IsUpdatedAt(value == "updatedAt"))
+            }
+        }
+
+        deserializer.deserialize_str(NameVisitor)
+    }
+}
+
 struct SessionEntry(Option<DateTime<Utc>>);
 
 impl<'de> de::Deserialize<'de> for SessionEntry {
@@ -165,8 +189,8 @@ impl<'de> de::Deserialize<'de> for SessionEntry {
                 mut map: A,
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut updated_at = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "updatedAt" {
+                while let Some(IsUpdatedAt(is_updated_at)) = map.next_key()? {
+                    if is_updated_at {
                         let raw: OptionalUpdatedAt = map.next_value()?;
                         updated_at = raw.0.and_then(DateTime::<Utc>::from_timestamp_millis);
                     } else {
@@ -224,64 +248,32 @@ impl<'de> de::Deserialize<'de> for SessionEntry {
     }
 }
 
-struct SessionIndex(HashMap<String, Option<DateTime<Utc>>>);
+type SessionIndex = HashMap<String, Option<DateTime<Utc>>>;
 
-impl<'de> de::Deserialize<'de> for SessionIndex {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct IndexVisitor;
-
-        impl<'de> Visitor<'de> for IndexVisitor {
-            type Value = SessionIndex;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON object mapping session keys to session entries")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut entries = HashMap::new();
-                while let Some((key, entry)) = map.next_entry::<String, SessionEntry>()? {
-                    // Duplicate keys follow last-write-wins semantics before counting skipped entries.
-                    entries.insert(key, entry.0);
-                }
-                Ok(SessionIndex(entries))
-            }
-        }
-
-        deserializer.deserialize_map(IndexVisitor)
-    }
+fn read_index(
+    input: impl Read,
+    max_bytes: u64,
+    window_bytes: usize,
+) -> std::result::Result<SessionIndex, StreamError> {
+    let mut entries = HashMap::new();
+    read_object(
+        input,
+        max_bytes,
+        window_bytes,
+        "a JSON object mapping session keys to session entries",
+        |key, SessionEntry(updated_at)| {
+            // Duplicate keys follow last-write-wins semantics before counting skipped entries.
+            entries.insert(key, updated_at);
+        },
+    )?;
+    Ok(entries)
 }
 
-fn read_sessions_file(path: &Path) -> Result<String> {
-    let file = File::open(path).map_err(|error| {
-        target(format!(
-            "Failed to read sessions file: {}: {error}",
-            path.display()
-        ))
-    })?;
-    let mut bytes = Vec::new();
-    file.take(MAX_SESSIONS_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            target(format!(
-                "Failed to read sessions file: {}: {error}",
-                path.display()
-            ))
-        })?;
-    if bytes.len() as u64 > MAX_SESSIONS_FILE_BYTES {
-        return Err(target(format!(
-            "Failed to read sessions file: {}: exceeds maximum size of {MAX_SESSIONS_FILE_BYTES} bytes",
-            path.display()
-        )));
-    }
-    String::from_utf8(bytes).map_err(|error| {
-        target(format!(
-            "Failed to read sessions file: {}: {error}",
-            path.display()
-        ))
-    })
+fn read_error(path: &Path, error: impl fmt::Display) -> Error {
+    target(format!(
+        "Failed to read sessions file: {}: {error}",
+        path.display()
+    ))
 }
 
 /// Lists the sessions of the file, newest first. `on_skip` receives the raw key of every invalid
@@ -292,9 +284,9 @@ pub fn list(
     limit: Option<usize>,
     on_skip: impl FnMut(&str),
 ) -> Result<Report> {
-    let content = read_sessions_file(path)?;
+    let file = File::open(path).map_err(|error| read_error(path, error))?;
     parse(
-        &content,
+        file,
         path,
         Utc::now().timestamp_millis(),
         status,
@@ -304,7 +296,7 @@ pub fn list(
 }
 
 fn parse(
-    content: &str,
+    input: impl Read,
     path: &Path,
     now_ms: i64,
     status_filter: Option<Status>,
@@ -312,8 +304,13 @@ fn parse(
     mut on_skip: impl FnMut(&str),
 ) -> Result<Report> {
     // The whole index must be a JSON object, but a bad entry should not hide valid ones.
-    let SessionIndex(entries) = serde_json::from_str(content)
-        .map_err(|error| target(format!("Failed to parse {}: {error}", path.display())))?;
+    let entries =
+        read_index(input, MAX_SESSIONS_FILE_BYTES, WINDOW_BYTES).map_err(|error| match error {
+            StreamError::Read(message) => read_error(path, message),
+            StreamError::Parse(message) => {
+                target(format!("Failed to parse {}: {message}", path.display()))
+            }
+        })?;
     let total = entries.len();
     let mut skipped_keys = Vec::new();
     let mut sessions = Vec::new();
@@ -431,7 +428,7 @@ mod tests {
         status: Option<Status>,
         limit: Option<usize>,
     ) -> Result<Report> {
-        super::parse(content, path, now_ms, status, limit, |_| ())
+        super::parse(content.as_bytes(), path, now_ms, status, limit, |_| ())
     }
 
     #[test]
@@ -611,7 +608,8 @@ mod tests {
                 "beyond": {"updatedAt": 1300001},
                 "edge": {"updatedAt": 1300000},
                 "now": {"updatedAt": 1000000}
-            }"#,
+            }"#
+            .as_bytes(),
             Path::new("sessions.json"),
             1_000_000,
             None,
@@ -817,5 +815,200 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The whole-input parse that `read_index` must match, errors included.
+    fn read_index_at_once(
+        bytes: &[u8],
+        max_bytes: u64,
+    ) -> std::result::Result<SessionIndex, StreamError> {
+        struct Index(SessionIndex);
+
+        impl<'de> de::Deserialize<'de> for Index {
+            fn deserialize<D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                struct IndexVisitor;
+
+                impl<'de> Visitor<'de> for IndexVisitor {
+                    type Value = Index;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("a JSON object mapping session keys to session entries")
+                    }
+
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> std::result::Result<Self::Value, A::Error> {
+                        let mut entries = HashMap::new();
+                        while let Some((key, entry)) = map.next_entry::<String, SessionEntry>()? {
+                            entries.insert(key, entry.0);
+                        }
+                        Ok(Index(entries))
+                    }
+                }
+
+                deserializer.deserialize_map(IndexVisitor)
+            }
+        }
+
+        if bytes.len() as u64 > max_bytes {
+            let message = format!("exceeds maximum size of {max_bytes} bytes");
+            return Err(StreamError::Read(message));
+        }
+        let text =
+            std::str::from_utf8(bytes).map_err(|error| StreamError::Read(error.to_string()))?;
+        serde_json::from_str(text)
+            .map(|Index(entries)| entries)
+            .map_err(|error| StreamError::Parse(error.to_string()))
+    }
+
+    fn assert_matches_whole_parse(bytes: &[u8], max_bytes: u64, windows: &[usize]) {
+        let expected = read_index_at_once(bytes, max_bytes);
+        for &window in windows {
+            assert_eq!(
+                read_index(bytes, max_bytes, window),
+                expected,
+                "window {window}: {:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn matches_the_whole_parse_wherever_the_window_cuts_the_input() {
+        let long_number = format!(r#"{{"a": {{"updatedAt": 1{}e-400}}}}"#, "0".repeat(400));
+        let deep = |depth| {
+            let (open, close) = ("[".repeat(depth), "]".repeat(depth));
+            format!(r#"{{"a": {{"x": {open}{close}, "updatedAt": 1}}, "b": {open}{close}}}"#)
+        };
+        let deep = [126, 127, 128, 129].map(deep);
+        let mut documents: Vec<&[u8]> = vec![
+            b"",
+            b" \n ",
+            b"{}",
+            b" {\r\n} \n",
+            b"{} x",
+            b"{}\n{}",
+            b"[1, 2]",
+            b"\n \"text \\n value\"",
+            b"12345",
+            b"-1.5e3 ",
+            b"nul",
+            b"nulx",
+            b"\"open",
+            b"{,",
+            b"{1: 2}",
+            b"{\"a\"}",
+            b"{\"a\" 1}",
+            b"{\"a\": }",
+            b"{\"a\": 1,}",
+            b"{\"a\": 1,, \"b\": 2}",
+            b"{\"a\": 1 \"b\": 2}",
+            b"{\"a\": 1]",
+            b"{\"a\": 12x}",
+            b"{\"a\": truex}",
+            b"{\"a\": 01}",
+            b"{\"a\": -}",
+            b"{\"a\": 1.}",
+            b"{\"a\": {\"updatedAt\": 1e999}}",
+            b"{\"a\": {\"updatedAt\": 1e99999999999}, \"b\": 1}",
+            b"{\"a\": {\"updatedAt\": 1,}}",
+            b"{\"a\": {\n\"updatedAt\": 1\n\"b\": 1}}",
+            b"{\"a\n\": 1}",
+            b"{\"a\": {\"b\": \"\t\"}}",
+            b"{\"\\ud83d\": 1}",
+            b"{\"\\ud83d\\ude00\": {\"updated\\u0041t\": 12345}, \"\\x\": 1}",
+            b"{\"a\": 12345, \"b\": {\"updatedAt\": 1234567890123}, \"c\": 1.5}\n",
+            b"{\"a\": {\"updatedAt\": 1}, \"a\": {\"updatedAt\": 2}, \"b\": [1, {}], \"c\": null}",
+            "{\"利用者\": {\"名前\": \"é 😀\",\n \"updatedAt\": 5}}".as_bytes(),
+            b"{\"a\": {\"b\": \"\xff\", \"updatedAt\": 5}}",
+            b"{\"a\": x, \"b\": \"\xe5\x88\"}",
+            b"{\"a\": 1}\xe5\x88",
+            long_number.as_bytes(),
+        ];
+        documents.extend(deep.iter().map(|document| document.as_bytes()));
+
+        let windows: Vec<usize> = (1..=80).chain([WINDOW_BYTES]).collect();
+        for document in documents {
+            assert_matches_whole_parse(document, 4096, &windows);
+            // Cut inputs, and inputs over the limit.
+            for length in 0..document.len().min(100) {
+                assert_matches_whole_parse(&document[..length], 4096, &[1, 7, 32]);
+                assert_matches_whole_parse(document, length as u64, &[1, 7, 32]);
+            }
+        }
+    }
+
+    #[test]
+    fn matches_the_whole_parse_after_random_changes() {
+        let mut document = String::from("{");
+        for index in 0..12 {
+            let separator = if index == 0 { "" } else { ",\n" };
+            let _ = write!(
+                document,
+                r#"{separator}"key {index} é": {{"n": [1, -2.5e1, {{}}], "s": "a\"\u00e9\n", "updatedAt": {}}}"#,
+                1_700_000_000_000_i64 + index
+            );
+        }
+        document.push('}');
+        assert!(read_index(document.as_bytes(), 4096, 64).is_ok());
+
+        let replacements = b"{}[]:,\"\\ \n\t0e-.x\xc3\xa9\xff";
+        let mut rng = Lcg(42);
+        for _ in 0..3000 {
+            let mut bytes = document.clone().into_bytes();
+            for _ in 0..=rng.next_range(2) {
+                let index = rng.next_range(bytes.len());
+                bytes[index] = replacements[rng.next_range(replacements.len())];
+            }
+            let window = 1 + rng.next_range(300);
+            assert_matches_whole_parse(&bytes, 4096, &[window]);
+        }
+    }
+
+    #[test]
+    fn reports_a_read_error_after_a_syntax_error() {
+        struct Broken;
+
+        impl Read for Broken {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("broken"))
+            }
+        }
+
+        let input = (&b"{\"a\": x, \"b\": 1, \"c\": 2"[..]).chain(Broken);
+        assert_eq!(
+            read_index(input, 4096, 8),
+            Err(StreamError::Read("broken".into()))
+        );
+    }
+
+    #[test]
+    fn reads_an_input_in_pieces_no_larger_than_its_members_need() {
+        struct Largest<R>(R, usize);
+
+        impl<R: Read> Read for Largest<R> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = self.1.max(buffer.len());
+                self.0.read(buffer)
+            }
+        }
+
+        let mut document = String::from("{");
+        for index in 0..5000 {
+            let separator = if index == 0 { "" } else { "," };
+            let text = "x".repeat(100);
+            let _ = write!(
+                document,
+                r#"{separator}"{index}": {{"text": "{text}", "updatedAt": {index}}}"#
+            );
+        }
+        document.push('}');
+        let mut input = Largest(document.as_bytes(), 0);
+        let index = read_index(&mut input, 1 << 20, 4096).unwrap();
+        assert_eq!(index.len(), 5000);
+        assert!(input.1 <= 4096, "read {} bytes at once", input.1);
     }
 }

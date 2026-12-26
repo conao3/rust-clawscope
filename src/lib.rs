@@ -8,3 +8,4 @@ mod generated;
 pub mod grammar;
 pub mod output;
 pub mod sessions;
+pub mod stream;
