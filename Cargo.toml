@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 # Preserve struct field order for --output table output.
 serde_json = { version = "1", features = ["preserve_order"] }
 unicode-width = "0.2.3"
-leanfran = { version = "0.28.1", default-features = false }
+leanfran = { version = "0.31.0", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["now"] }
 
 [lints.rust]

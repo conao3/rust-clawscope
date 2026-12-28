@@ -165,7 +165,7 @@ theorem precedes_total (a b : Entry) : (precedes a b || precedes b a) = true := 
   rcases Int.lt_trichotomy a.updatedAt b.updatedAt with h | h | h
   next => exact .inr (.inl h)
   next =>
-    rcases String.le_total a.key b.key with k | k
+    rcases Std.le_total (a := a.key) (b := b.key) with k | k
     next => exact .inl (.inr ⟨h, k⟩)
     next => exact .inr (.inr ⟨h.symm, k⟩)
   next => exact .inl (.inl h)
@@ -177,7 +177,7 @@ theorem precedes_trans (a b c : Entry) (hab : precedes a b = true) (hbc : preced
   next => exact .inl (by omega)
   next => exact .inl (by omega)
   next => exact .inl (by omega)
-  next => exact .inr ⟨by omega, String.le_trans k k'⟩
+  next => exact .inr ⟨by omega, Std.le_trans k k'⟩
 
 /-- Without a limit, the selection holds exactly the entries of the wanted status. -/
 theorem select_perm (offset : Int) (status : Option Status) (entries : List Entry) :
