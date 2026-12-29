@@ -46,7 +46,7 @@
               owner = "conao3";
               repo = "lean-leanfran";
               tag = "v${finalAttrs.version}";
-              hash = "sha256-v+SDWBlyWJPcFtE/mZ1g35XMCdO3XNW6Cxd8gcfZrRg=";
+              hash = "sha256-z6SOL6idGzXnAgjamVW2u+d09yQ3TU5uq8NvdAt1IW8=";
             };
             nativeBuildInputs = [
               pkgs.lean4
